@@ -128,6 +128,8 @@ def test_flashinfer_attention_warmup_gate(
     workers = _workers(backend_names_by_rank)
     pp_group = _PPGroup(len(workers))
     monkeypatch.setattr(parallel_state, "get_pp_group", lambda: pp_group)
+    # TP=1: the TP vote is skipped and the gate keeps its PP-only semantics.
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: _PPGroup(1))
     warmup_workers = []
     monkeypatch.setattr(
         kernel_warmup,
@@ -144,4 +146,120 @@ def test_flashinfer_attention_warmup_gate(
             future.result()
 
     expected_warmup_calls = pp_group.world_size if expected_warmup else 0
+    assert len(warmup_workers) == expected_warmup_calls
+
+
+@pytest.mark.parametrize(
+    ("tp_backend_names", "expected_warmup"),
+    [
+        ((("FLASHINFER",), ("FLASHINFER",)), True),
+        ((("FLASHINFER",), ("OTHER_ATTENTION",)), False),
+        ((("OTHER_ATTENTION",), ("OTHER_ATTENTION",)), False),
+    ],
+)
+@pytest.mark.cpu_test
+def test_flashinfer_attention_warmup_tp_consensus(
+    monkeypatch, tp_backend_names, expected_warmup
+):
+    """TP=2, PP=1: a TP peer that is not on FlashInfer vetoes the warmup."""
+    workers = _workers(tp_backend_names)
+    monkeypatch.setattr(parallel_state, "get_pp_group", lambda: _PPGroup(1))
+    tp_group = _PPGroup(len(workers))
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: tp_group)
+    warmup_workers = []
+    monkeypatch.setattr(
+        kernel_warmup,
+        "mixed_batch_attention_warmup",
+        lambda worker: warmup_workers.append(worker),
+    )
+
+    with ThreadPoolExecutor(max_workers=len(workers)) as executor:
+        futures = [
+            executor.submit(kernel_warmup._warmup_flashinfer_attention, worker)
+            for worker in workers
+        ]
+        for future in futures:
+            future.result()
+
+    expected_warmup_calls = len(workers) if expected_warmup else 0
+    assert len(warmup_workers) == expected_warmup_calls
+
+
+@pytest.mark.parametrize(
+    # (per PP stage: per TP rank backend names), expected warmup on all ranks
+    ("stage_tp_backends", "expected_warmup"),
+    [
+        # Every rank is eligible.
+        ((("FLASHINFER", "FLASHINFER"), ("FLASHINFER", "FLASHINFER")), True),
+        # Both stages have a TP mismatch.
+        ((("FLASHINFER", "OTHER"), ("FLASHINFER", "OTHER")), False),
+        # A stage without FlashInfer is allowed when its TP peers agree.
+        ((("FLASHINFER", "FLASHINFER"), ("OTHER", "OTHER")), True),
+        ((("OTHER", "OTHER"), ("OTHER", "OTHER")), False),
+        # An eligible stage must not hide a TP mismatch on another stage.
+        ((("FLASHINFER", "OTHER"), ("FLASHINFER", "FLASHINFER")), False),
+        ((("FLASHINFER", "FLASHINFER"), ("OTHER", "FLASHINFER")), False),
+        # Eligibility on different stages must not hide either TP mismatch.
+        ((("FLASHINFER", "OTHER"), ("OTHER", "FLASHINFER")), False),
+        (
+            (
+                ("FLASHINFER", "FLASHINFER"),
+                ("OTHER", "OTHER"),
+                ("FLASHINFER", "FLASHINFER"),
+            ),
+            True,
+        ),
+        (
+            (
+                ("FLASHINFER", "FLASHINFER"),
+                ("OTHER", "OTHER"),
+                ("FLASHINFER", "OTHER"),
+            ),
+            False,
+        ),
+    ],
+)
+@pytest.mark.cpu_test
+def test_flashinfer_attention_warmup_pp_tp_consensus(
+    monkeypatch, stage_tp_backends, expected_warmup
+):
+    """Any TP eligibility mismatch vetoes warmup across all PP stages."""
+    tp_size = len(stage_tp_backends[0])
+    pp_size = len(stage_tp_backends)
+    # grid[pp_idx][tp_idx] is the worker at PP stage pp_idx, TP rank tp_idx,
+    # with attention groups named by stage_tp_backends[pp_idx][tp_idx].
+    grid: list[list[_Worker]] = []
+    for stage_backends in stage_tp_backends:
+        row = []
+        for tp_idx in range(tp_size):
+            row.append(_workers(((stage_backends[tp_idx],),))[0])
+        grid.append(row)
+
+    pp_groups = [_PPGroup(pp_size) for _ in range(tp_size)]
+    tp_groups = [_PPGroup(tp_size) for _ in range(pp_size)]
+    rank = threading.local()
+
+    monkeypatch.setattr(parallel_state, "get_pp_group", lambda: pp_groups[rank.tp])
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: tp_groups[rank.pp])
+    warmup_workers = []
+    monkeypatch.setattr(
+        kernel_warmup,
+        "mixed_batch_attention_warmup",
+        lambda worker: warmup_workers.append(worker),
+    )
+
+    def run(worker, tp_idx, pp_idx):
+        rank.tp, rank.pp = tp_idx, pp_idx
+        kernel_warmup._warmup_flashinfer_attention(worker)
+
+    with ThreadPoolExecutor(max_workers=tp_size * pp_size) as executor:
+        futures = [
+            executor.submit(run, grid[pp_idx][tp_idx], tp_idx, pp_idx)
+            for pp_idx in range(pp_size)
+            for tp_idx in range(tp_size)
+        ]
+        for future in futures:
+            future.result()
+
+    expected_warmup_calls = tp_size * pp_size if expected_warmup else 0
     assert len(warmup_workers) == expected_warmup_calls
