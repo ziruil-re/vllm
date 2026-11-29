@@ -91,7 +91,7 @@ def _outside_kv_cache_transient_window(worker: "Worker") -> Generator[None]:
 
 
 def _warmup_flashinfer_attention(worker: "Worker") -> None:
-    from vllm.distributed.parallel_state import get_pp_group
+    from vllm.distributed.parallel_state import get_pp_group, get_tp_group
 
     # Only warmup if the model has FlashInfer attention groups
     # and is not a pooling model
@@ -110,8 +110,11 @@ def _warmup_flashinfer_attention(worker: "Worker") -> None:
             for group in groups
         )
     )
-    # The mixed warmup uses worker.execute_model, which participates in PP
-    # send/recv operations. Every PP rank must make the same warmup decision.
+    # The mixed warmup uses worker.execute_model, which participates in both
+    # PP send/recv and TP all-reduce operations. Every rank sharing those
+    # collectives must make the same warmup decision: a rank that enters the
+    # warmup while a peer skips it blocks forever inside its first collective,
+    # and the engine hangs at startup with no error (#51340).
     pp_group = get_pp_group()
     eligible_pp_ranks = int(local_flashinfer_warmup)
     if pp_group.world_size > 1:
@@ -119,9 +122,24 @@ def _warmup_flashinfer_attention(worker: "Worker") -> None:
         pp_group.cpu_all_reduce_(eligibility)
         eligible_pp_ranks = int(eligibility.item())
 
-    if eligible_pp_ranks > 0:
+    # TP peers share the all-reduces issued by worker.execute_model, so they
+    # must reach the same decision even when PP == 1. Unlike PP, TP divergence
+    # is environmental (every TP rank serves the same layers), so a peer that
+    # fell back from FlashInfer should veto the warmup for the whole TP group
+    # (degraded startup, logged) rather than gate it in.
+    tp_group = get_tp_group()
+    if tp_group.world_size > 1:
+        eligibility = torch.tensor([eligible_pp_ranks], dtype=torch.int32, device="cpu")
+        tp_group.cpu_all_reduce_(eligibility)
+        should_warmup = int(eligibility.item()) == tp_group.world_size
+    else:
+        should_warmup = eligible_pp_ranks > 0
+
+    if should_warmup:
         logger.info_once("Warming up FlashInfer attention.")
         mixed_batch_attention_warmup(worker)
+    else:
+        logger.info_once("Skipping FlashInfer attention warmup (rank consensus).")
 
 
 def _ll_bf16_router_shapes_from_model(
