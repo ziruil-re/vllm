@@ -140,10 +140,7 @@ def test_control_transport_failure_releases_nixl_and_shared_region(monkeypatch):
     monkeypatch.setattr(nixl_utils, "nixl_agent_config", object())
     monkeypatch.setattr(data_mod, "NixlDataTransport", lambda **kwargs: data)
     monkeypatch.setattr(zmq_mod, "ZmqClientTransport", fail_control_transport)
-    cfg = create_ec_vllm_config(ec_role="ec_consumer")
-    cfg.model_config.hf_config = None
-    cfg.model_config.get_inputs_embeds_size.return_value = 8
-    cfg.model_config.model = "test-model"
+    cfg = create_ec_vllm_config(ec_role="ec_consumer", embed_width=8)
     cfg.ec_transfer_config.ec_connector_extra_config["ec_enable_nixl"] = True
 
     try:

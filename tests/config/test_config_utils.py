@@ -752,3 +752,73 @@ def test_offline_config_factories_validate_arguments():
             model_config=model_cfg,
             model_config_kwargs={"max_model_len": 128},
         )
+
+
+def test_shared_v1_utils_config_builders_work_without_network(monkeypatch):
+    """Shared `tests/v1/**/utils.py` config helpers must construct genuine
+    `VllmConfig` instances offline without socket/DNS/Hub calls."""
+    from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
+    from tests.v1.kv_connector.umbp_test_utils import (
+        _vllm_config as create_umbp_vllm_config,
+    )
+    from tests.v1.kv_connector.unit.offloading_connector.utils import (
+        create_offloading_vllm_config,
+    )
+    from tests.v1.kv_connector.unit.utils import (
+        make_nixl_push_scheduler,
+        make_nixl_scheduler,
+    )
+
+    def _deny_network(*args, **kwargs):
+        raise OSError(f"Unexpected network call: {args} {kwargs}")
+
+    monkeypatch.setattr(socket.socket, "connect", _deny_network)
+    monkeypatch.setattr(socket.socket, "connect_ex", _deny_network)
+    monkeypatch.setattr(socket, "getaddrinfo", _deny_network)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", _deny_network)
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
+    monkeypatch.setattr(hf_constants, "HF_HUB_OFFLINE", True)
+
+    ec_cfg = create_ec_vllm_config(ec_role="ec_producer")
+    assert isinstance(ec_cfg, VllmConfig)
+    assert ec_cfg.model_config.get_inputs_embeds_size() == 32
+    assert ec_cfg.model_config.multimodal_config.mm_encoder_only is True
+
+    ec_tp_cfg = create_ec_vllm_config(tensor_parallel_size=2, embed_width=8)
+    assert ec_tp_cfg.model_config.get_inputs_embeds_size() == 8
+    assert ec_tp_cfg.parallel_config.tensor_parallel_size == 2
+
+    umbp_cfg = create_umbp_vllm_config(
+        {"mode": "embedded"},
+        tensor_parallel_size=2,
+        decode_context_parallel_size=2,
+        world_size=2,
+    )
+    assert isinstance(umbp_cfg, VllmConfig)
+    assert umbp_cfg.parallel_config.world_size == 2
+    assert umbp_cfg.parallel_config.decode_context_parallel_size == 2
+    assert umbp_cfg.max_in_flight_tokens == 64
+
+    assert isinstance(make_nixl_scheduler().vllm_config, VllmConfig)
+    assert isinstance(make_nixl_push_scheduler().vllm_config, VllmConfig)
+
+    offload_cfg = create_offloading_vllm_config(num_key_value_heads=2)
+    assert isinstance(offload_cfg, VllmConfig)
+    assert offload_cfg.model_config.get_total_num_kv_heads() == 2
+    assert offload_cfg.model_config.use_mla is False
+
+    dcp3_offload_cfg = create_offloading_vllm_config(
+        tensor_parallel_size=3, decode_context_parallel_size=3
+    )
+    assert dcp3_offload_cfg.model_config.get_total_num_kv_heads() == 1
+    assert (
+        dcp3_offload_cfg.model_config.model_arch_config.total_num_attention_heads % 3
+        == 0
+    )
+
+    mla_offload_cfg = create_offloading_vllm_config(
+        use_mla=True, tensor_parallel_size=2
+    )
+    assert isinstance(mla_offload_cfg, VllmConfig)
+    assert mla_offload_cfg.model_config.use_mla is True

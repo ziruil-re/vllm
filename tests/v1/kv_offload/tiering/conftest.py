@@ -10,10 +10,10 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from tests.v1.kv_connector.unit.offloading_connector.test_config import (
-    _make_vllm_config,
+from tests.v1.kv_connector.unit.offloading_connector.utils import (
+    create_offloading_vllm_config,
+    make_kv_cache_group,
 )
-from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
 from tests.v1.kv_connector.unit.utils import as_single_stage
 from tests.v1.kv_offload.conftest import positions_for
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
@@ -67,15 +67,13 @@ def make_gqa_offloading_spec(
     }
     if blocks_per_chunk != 1:
         extra_config["blocks_per_chunk"] = blocks_per_chunk
-    config = _make_vllm_config(
+    config = create_offloading_vllm_config(
         tensor_parallel_size=tp_size,
         decode_context_parallel_size=dcp_size,
+        num_key_value_heads=total_kv_heads,
         extra_config=extra_config,
     )
     config.cache_config.block_size = block_size
-    get_kv_heads = config.model_config.get_total_num_kv_heads
-    assert isinstance(get_kv_heads, MagicMock)
-    get_kv_heads.return_value = total_kv_heads
     config.cache_config.kv_cache_layout = layout
     config.parallel_config.distributed_executor_backend = "mp"
     cache_spec = AttentionSpec(

@@ -879,14 +879,7 @@ def make_nixl_scheduler(
         mamba_enabled=has_mamba,
     )
     sched.kv_cache_config.hash_block_size = 16
-    sched.vllm_config = SimpleNamespace(
-        num_prefill_lookahead_tokens=0,
-        num_reprefillable_tokens=0,
-        num_hash_lookahead_tokens=0,
-        cache_config=CacheConfig(block_size=16),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
-        kv_transfer_config=None,
-    )
+    sched.vllm_config = VllmConfig(cache_config=CacheConfig(block_size=16))
 
     if heartbeat:
         sched._heartbeat_by_engine = {}
@@ -926,7 +919,6 @@ def make_nixl_push_scheduler(
     fields touched by the unit tests are populated.
     """
     from types import SimpleNamespace
-    from unittest.mock import MagicMock
 
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_scheduler import (
         NixlPushConnectorScheduler,
@@ -963,15 +955,7 @@ def make_nixl_push_scheduler(
 
     # vllm_config is consulted for parallel_config.tensor_parallel_size, and by
     # `_prefill_backoff` on both the P and D prefill paths.
-    vllm_config = MagicMock()
-    vllm_config.parallel_config.tensor_parallel_size = 1
-    vllm_config.parallel_config.decode_context_parallel_size = 1
-    vllm_config.parallel_config.max_dcp_size = 1
-    vllm_config.cache_config = CacheConfig(block_size=16)
-    vllm_config.num_prefill_lookahead_tokens = 0
-    vllm_config.num_reprefillable_tokens = 0
-    vllm_config.num_hash_lookahead_tokens = 0
-    sched.vllm_config = vllm_config
+    sched.vllm_config = VllmConfig(cache_config=CacheConfig(block_size=16))
 
     # Push-specific state.
     sched._push_pending_registrations = {}

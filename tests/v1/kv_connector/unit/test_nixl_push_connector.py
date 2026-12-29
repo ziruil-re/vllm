@@ -256,6 +256,7 @@ class TestPushScheduler:
         assert ret_params is not None
         assert ret_params["do_remote_prefill"] is True
         assert ret_params["do_remote_decode"] is False
+        assert ret_params["pp_size"] == 1
         assert request.request_id in sched._finished_request_blocks
         assert request.request_id in sched._newly_finished_push_blocks
         assert request.request_id in sched._reqs_need_send  # lease armed

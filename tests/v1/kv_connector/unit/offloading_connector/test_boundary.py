@@ -6,11 +6,13 @@ import torch
 
 from tests.v1.kv_connector.unit.offloading_connector.test_config import (
     _make_mamba_hybrid_kv_cache_config,
-    _make_vllm_config,
 )
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     MockOffloadingSpec,
     make_kv_cache_group,
+)
+from tests.v1.kv_connector.unit.offloading_connector.utils import (
+    create_offloading_vllm_config as _make_vllm_config,
 )
 from tests.v1.kv_connector.unit.utils import as_single_stage, create_request
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (

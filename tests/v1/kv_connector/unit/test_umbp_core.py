@@ -651,7 +651,7 @@ def _handshake_report(connector: UMBPStoreConnector) -> UMBPHandshakeMetadata:
     return report
 
 
-def _pp_vllm_config(extra: dict, rank: int = 0) -> SimpleNamespace:
+def _pp_vllm_config(extra: dict, rank: int = 0) -> VllmConfig:
     return _vllm_config(extra, rank=rank, pipeline_parallel_size=2, world_size=2)
 
 

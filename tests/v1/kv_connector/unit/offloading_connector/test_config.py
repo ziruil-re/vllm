@@ -3,8 +3,7 @@
 """Tests for translating vLLM cache metadata to native offloading config."""
 
 from dataclasses import replace
-from typing import Any, cast
-from unittest.mock import MagicMock, patch
+from typing import Any
 
 import pytest
 import torch
@@ -14,6 +13,9 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     make_kv_cache_group_from_specs,
 )
+from tests.v1.kv_connector.unit.offloading_connector.utils import (
+    create_offloading_vllm_config as _make_vllm_config,
+)
 from tests.v1.kv_connector.unit.utils import (
     as_pipeline_stage,
     as_single_stage,
@@ -22,11 +24,9 @@ from tests.v1.kv_connector.unit.utils import (
 )
 from vllm.config import (
     AuxOutputConfig,
-    KVTransferConfig,
-    ParallelConfig,
     ParallelGroup,
-    VllmConfig,
 )
+from vllm.config.attention import HiSparseConfig
 from vllm.distributed.aux_output_connector.connector import retained_objects
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
@@ -38,7 +38,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.state imp
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
-from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
@@ -68,47 +67,6 @@ from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
 from vllm.v1.kv_offload.fs.worker import FSOffloadingWorker
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
-
-
-def _make_vllm_config(
-    *,
-    extra_config: dict[str, Any] | None = None,
-    use_mla: bool = False,
-    tensor_parallel_size: int = 1,
-    pipeline_parallel_size: int = 1,
-    prefill_context_parallel_size: int = 1,
-    decode_context_parallel_size: int = 1,
-) -> VllmConfig:
-    config = MagicMock()
-    config.num_hash_lookahead_tokens = 0
-    config.cache_config.block_size = 16
-    config.cache_config.enable_prefix_caching = True
-    config.cache_config.prefix_match_unit = None
-    config.cache_config.cache_dtype = torch.float16
-    config.cache_config.prefix_cache_retention_interval = None
-    config.model_config.model = "test-model"
-    config.model_config.max_model_len = 4096
-    config.model_config.use_mla = use_mla
-    # _full_attention_spec's heads at tp=1: the parallelism-agnostic gate
-    # requires the head shard to cover the model's KV heads exactly
-    config.model_config.get_total_num_kv_heads.return_value = 4
-    world_size = (
-        tensor_parallel_size * pipeline_parallel_size * prefill_context_parallel_size
-    )
-    with patch.object(current_platform, "device_count", return_value=world_size):
-        config.parallel_config = ParallelConfig(
-            tensor_parallel_size=tensor_parallel_size,
-            pipeline_parallel_size=pipeline_parallel_size,
-            prefill_context_parallel_size=prefill_context_parallel_size,
-            decode_context_parallel_size=decode_context_parallel_size,
-        )
-    config.kv_events_config = None
-    config.kv_transfer_config = KVTransferConfig(
-        kv_connector="OffloadingConnector",
-        kv_role="kv_both",
-        kv_connector_extra_config=dict(extra_config or {}),
-    )
-    return cast(VllmConfig, config)
 
 
 def _make_kv_cache_config() -> KVCacheConfig:
@@ -614,8 +572,8 @@ def test_hisparse_indexer_tier_defaults_to_host_pool_tokens(
     )
 
     config = _make_vllm_config()
-    config.attention_config.hisparse_config.auto_total_host_mem_gib = (
-        auto_total_host_mem_gib
+    config.attention_config.hisparse_config = HiSparseConfig(
+        auto_total_host_mem_gib=auto_total_host_mem_gib
     )
 
     offloading_config = build_offloading_config(config, kv_cache_config)
@@ -1605,12 +1563,10 @@ def test_canonical_gqa_file_size_matches_across_tp_and_dcp(
     config = _make_vllm_config(
         tensor_parallel_size=tp_size,
         decode_context_parallel_size=dcp_size,
+        num_key_value_heads=total_kv_heads,
         extra_config={"canonical_layout": canonical, "cpu_bytes_to_use": 1 << 20},
     )
     config.cache_config.block_size = block_size
-    get_kv_heads = config.model_config.get_total_num_kv_heads
-    assert isinstance(get_kv_heads, MagicMock)
-    get_kv_heads.return_value = total_kv_heads
     config.cache_config.kv_cache_layout = "LBNHC"
     config.parallel_config.distributed_executor_backend = "mp"
     cache_spec = AttentionSpec(
@@ -1639,11 +1595,9 @@ def test_canonical_gqa_file_size_matches_across_tp_and_dcp(
     if canonical and total_kv_heads == 1:
         ref_config = _make_vllm_config(
             tensor_parallel_size=1,
+            num_key_value_heads=1,
             extra_config={"canonical_layout": True, "cpu_bytes_to_use": 1 << 20},
         )
-        ref_get_kv_heads = ref_config.model_config.get_total_num_kv_heads
-        assert isinstance(ref_get_kv_heads, MagicMock)
-        ref_get_kv_heads.return_value = 1
         ref_config.cache_config.kv_cache_layout = "LBNHC"
         ref_spec = TieringOffloadingSpec(
             build_offloading_config(
@@ -1696,11 +1650,9 @@ def test_canonical_dcp_certification_gates():
             tensor_parallel_size=tp,
             decode_context_parallel_size=dcp,
             prefill_context_parallel_size=pcp,
+            num_key_value_heads=total_kv_heads,
             extra_config={"canonical_layout": True},
         )
-        get_kv_heads = cfg.model_config.get_total_num_kv_heads
-        assert isinstance(get_kv_heads, MagicMock)
-        get_kv_heads.return_value = total_kv_heads
         first = specs[0].spec if isinstance(specs[0], KVCacheLayerConfig) else specs[0]
         cfg.cache_config.block_size = first.block_size
         if kv_cache_layout is not None:

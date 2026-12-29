@@ -91,10 +91,8 @@ def _make_region() -> ECSharedRegion:
     )
 
 
-def _vllm_config(rank: int = 0) -> Mock:
-    config = create_ec_vllm_config(rank=rank, dtype=_DTYPE)
-    config.model_config.get_inputs_embeds_size.return_value = _HIDDEN_DIM
-    return config
+def _vllm_config(rank: int = 0):
+    return create_ec_vllm_config(rank=rank, dtype=_DTYPE, embed_width=_HIDDEN_DIM)
 
 
 def _meta(

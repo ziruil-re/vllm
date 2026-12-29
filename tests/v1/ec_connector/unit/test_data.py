@@ -1306,10 +1306,7 @@ def test_scheduler_builds_moriio_transport_from_extra_config(fake_mori, monkeypa
     )
     monkeypatch.setattr(sched_mod, "create_ec_shared_region", lambda cfg: region)
     monkeypatch.setenv("VLLM_EC_SIDE_CHANNEL_HOST", "127.0.0.1")
-    cfg = create_ec_vllm_config(ec_role="ec_consumer")
-    cfg.model_config.hf_config = None
-    cfg.model_config.get_inputs_embeds_size.return_value = 8
-    cfg.model_config.model = "test-model"
+    cfg = create_ec_vllm_config(ec_role="ec_consumer", embed_width=8)
     cfg.ec_transfer_config.ec_connector_extra_config.update(
         ec_enable_nixl=True, ec_transport="moriio"
     )
@@ -1333,10 +1330,7 @@ def _moriio_scheduler(monkeypatch, region):
 
     monkeypatch.setattr(sched_mod, "create_ec_shared_region", lambda cfg: region)
     monkeypatch.setenv("VLLM_EC_SIDE_CHANNEL_HOST", "127.0.0.1")
-    cfg = create_ec_vllm_config(ec_role="ec_consumer")
-    cfg.model_config.hf_config = None
-    cfg.model_config.get_inputs_embeds_size.return_value = 8
-    cfg.model_config.model = "test-model"
+    cfg = create_ec_vllm_config(ec_role="ec_consumer", embed_width=8)
     cfg.ec_transfer_config.ec_connector_extra_config.update(
         ec_enable_nixl=True, ec_transport="moriio"
     )

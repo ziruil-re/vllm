@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import math
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from transformers import DeepseekV2Config, LlamaConfig
 
+from tests.config_utils import create_test_vllm_config
 from tests.v1.core.utils import uniform_spec
 from tests.v1.kv_connector.unit.utils import (
     EOS_TOKEN_ID,
@@ -18,8 +21,12 @@ from tests.v1.kv_connector.unit.utils import (
 )
 from vllm import SamplingParams
 from vllm.config import (
+    CacheConfig,
+    DeviceConfig,
     KVEventsConfig,
     KVTransferConfig,
+    ParallelConfig,
+    SchedulerConfig,
     VllmConfig,
     set_current_vllm_config,
 )
@@ -32,6 +39,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
 from vllm.forward_context import ForwardContext
+from vllm.platforms import current_platform
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import (
     get_request_block_hasher,
@@ -85,6 +93,112 @@ from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.worker.utils import allocate_kv_cache
+
+
+def create_offloading_vllm_config(
+    *,
+    extra_config: dict[str, Any] | None = None,
+    use_mla: bool = False,
+    num_attention_heads: int | None = None,
+    num_key_value_heads: int | None = None,
+    tensor_parallel_size: int = 1,
+    pipeline_parallel_size: int = 1,
+    prefill_context_parallel_size: int = 1,
+    decode_context_parallel_size: int = 1,
+) -> VllmConfig:
+    """Build a real offline `VllmConfig` for `OffloadingConnector` unit tests."""
+    num_layers = max(4, pipeline_parallel_size)
+    if use_mla:
+        mla_heads = num_attention_heads or (
+            tensor_parallel_size * math.ceil(16 / tensor_parallel_size)
+        )
+        mla_hidden_size = max(512, mla_heads * 32)
+        hf_config = DeepseekV2Config(
+            architectures=["DeepseekV2ForCausalLM"],
+            hidden_size=mla_hidden_size,
+            intermediate_size=mla_hidden_size * 2,
+            moe_intermediate_size=256,
+            num_hidden_layers=num_layers,
+            num_attention_heads=mla_heads,
+            num_key_value_heads=mla_heads,
+            kv_lora_rank=512,
+            q_lora_rank=256,
+            qk_nope_head_dim=128,
+            qk_rope_head_dim=64,
+            v_head_dim=128,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+            vocab_size=1024,
+            max_position_embeddings=32768,
+            dtype="float16",
+        )
+    else:
+        dcp_over_tp = (
+            decode_context_parallel_size // prefill_context_parallel_size
+            if decode_context_parallel_size > prefill_context_parallel_size
+            else 1
+        )
+        if num_key_value_heads is None:
+            if decode_context_parallel_size > prefill_context_parallel_size:
+                num_key_value_heads = max(1, tensor_parallel_size // dcp_over_tp)
+            else:
+                # Match `_full_attention_spec`'s 4 KV heads at TP=1 so the
+                # parallelism-agnostic gate covers the model's KV heads cleanly.
+                num_key_value_heads = 4
+        if num_attention_heads is None:
+            head_unit = math.lcm(
+                num_key_value_heads * dcp_over_tp, tensor_parallel_size
+            )
+            num_attention_heads = head_unit * math.ceil(8 / head_unit)
+        hf_config = LlamaConfig(
+            architectures=["LlamaForCausalLM"],
+            hidden_size=num_attention_heads * 64,
+            intermediate_size=num_attention_heads * 128,
+            num_hidden_layers=num_layers,
+            num_attention_heads=num_attention_heads,
+            num_key_value_heads=num_key_value_heads,
+            vocab_size=1024,
+            max_position_embeddings=32768,
+            dtype="float16",
+        )
+
+    world_size = (
+        tensor_parallel_size * pipeline_parallel_size * prefill_context_parallel_size
+    )
+    with patch.object(current_platform, "device_count", return_value=world_size):
+        parallel_config = ParallelConfig(
+            tensor_parallel_size=tensor_parallel_size,
+            pipeline_parallel_size=pipeline_parallel_size,
+            prefill_context_parallel_size=prefill_context_parallel_size,
+            decode_context_parallel_size=decode_context_parallel_size,
+        )
+        vllm_config = create_test_vllm_config(
+            hf_config,
+            model_config_kwargs={"max_model_len": 4096, "dtype": "float16"},
+            cache_config=CacheConfig(
+                block_size=16,
+                enable_prefix_caching=True,
+                prefix_cache_retention_interval=None,
+            ),
+            parallel_config=parallel_config,
+            scheduler_config=SchedulerConfig(
+                max_num_seqs=16,
+                max_num_batched_tokens=4096,
+                max_model_len=4096,
+                is_encoder_decoder=False,
+            ),
+            device_config=DeviceConfig("cpu"),
+        )
+    vllm_config.model_config.model = "test-model"
+    vllm_config.kv_transfer_config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config=dict(extra_config or {}),
+    )
+    vllm_config.num_hash_lookahead_tokens = (
+        vllm_config._resolve_num_hash_lookahead_tokens()
+    )
+    return vllm_config
 
 
 def make_kv_cache_group_from_specs(

@@ -21,8 +21,19 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import torch
+from transformers import LlamaConfig
 
+from tests.config_utils import create_test_model_config, create_test_vllm_config
 from tests.v1.core.utils import new_kv_cache_group
+from vllm.config import (
+    CacheConfig,
+    DeviceConfig,
+    KVTransferConfig,
+    ParallelConfig,
+    SchedulerConfig,
+    VllmConfig,
+)
+from vllm.config.parallel import ParallelGroup
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.data import (
     BlockTransferPlan,
     KVLayoutDescriptor,
@@ -405,39 +416,67 @@ def make_kv_cache_manager(
 
 def _vllm_config(
     extra: dict, prefix_match_unit: int | None = None, **parallel_overrides
-) -> SimpleNamespace:
-    parallel = {
-        "tensor_parallel_size": 1,
-        "pipeline_parallel_size": 1,
-        "decode_context_parallel_size": 1,
-        "world_size": 1,
-    }
-    parallel.update(parallel_overrides)
-    parallel.setdefault("max_dcp_size", parallel["decode_context_parallel_size"])
-    return SimpleNamespace(
-        kv_transfer_config=SimpleNamespace(
+) -> VllmConfig:
+    world_size = parallel_overrides.pop("world_size", None)
+    max_dcp_size = parallel_overrides.pop("max_dcp_size", None)
+    model_dcp = parallel_overrides.get("decode_context_parallel_size", 1)
+    if max_dcp_size is not None and max_dcp_size > model_dcp:
+        dcp_groups = dict(
+            parallel_overrides.get("decode_context_parallel_group_sizes") or {}
+        )
+        dcp_groups.setdefault(ParallelGroup.INDEXER, max_dcp_size)
+        parallel_overrides["decode_context_parallel_group_sizes"] = dcp_groups
+    parallel_config = ParallelConfig(
+        distributed_executor_backend="mp",
+        **parallel_overrides,
+    )
+    if world_size is not None:
+        parallel_config.world_size = world_size
+
+    tp_size = parallel_config.tensor_parallel_size
+    pp_size = parallel_config.pipeline_parallel_size
+    pcp_size = parallel_config.prefill_context_parallel_size
+    dcp_size = parallel_config.max_dcp_size
+    dcp_over_tp = dcp_size // pcp_size if dcp_size > pcp_size else 1
+    num_kv_heads = max(1, tp_size // dcp_over_tp) if dcp_size > pcp_size else 4
+    head_unit = math.lcm(num_kv_heads * dcp_over_tp, tp_size)
+    num_attention_heads = head_unit * math.ceil(4 / head_unit)
+    hf_config = LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        hidden_size=num_attention_heads * 64,
+        intermediate_size=num_attention_heads * 128,
+        num_hidden_layers=max(2, pp_size),
+        num_attention_heads=num_attention_heads,
+        num_key_value_heads=num_kv_heads,
+        vocab_size=1024,
+        max_position_embeddings=2048,
+    )
+    model_config = create_test_model_config(hf_config, max_model_len=128, revision="r1")
+    vllm_config = create_test_vllm_config(
+        model_config=model_config,
+        kv_transfer_config=KVTransferConfig(
             kv_connector="UMBPStoreConnector",
+            kv_role="kv_both",
             kv_connector_module_path=None,
             kv_connector_extra_config=extra,
         ),
-        cache_config=SimpleNamespace(
+        cache_config=CacheConfig(
             block_size=16,
             enable_prefix_caching=True,
             prefix_match_unit=prefix_match_unit,
         ),
-        model_config=SimpleNamespace(
-            model="test-model",
-            revision="r1",
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=16,
+            max_num_batched_tokens=64,
             max_model_len=128,
+            is_encoder_decoder=False,
+            async_scheduling=False,
         ),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=64),
-        speculative_config=None,
-        kv_events_config=None,
-        max_in_flight_tokens=64,
-        num_prefill_lookahead_tokens=0,
-        num_hash_lookahead_tokens=0,
-        parallel_config=SimpleNamespace(**parallel),
+        parallel_config=parallel_config,
+        device_config=DeviceConfig("cpu"),
     )
+    vllm_config.model_config.model = "test-model"
+    return vllm_config
 
 
 def make_request(request_id: str = "req", **overrides) -> SimpleNamespace:

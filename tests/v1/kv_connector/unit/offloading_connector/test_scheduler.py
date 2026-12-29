@@ -21,7 +21,6 @@ from tests.v1.kv_connector.unit.offloading_connector.test_config import (
     _full_attention_spec,
     _make_kv_cache_config,
     _make_mamba_hybrid_kv_cache_config,
-    _make_vllm_config,
     _swa_group,
 )
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
@@ -36,6 +35,9 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     release_worker_region_on_shutdown,
     sliding_window_layer,
     to_keys,
+)
+from tests.v1.kv_connector.unit.offloading_connector.utils import (
+    create_offloading_vllm_config as _make_vllm_config,
 )
 from tests.v1.kv_connector.unit.test_nixl_simple_cpu_offload import (
     NIXL_WRAPPER_PATCH,
